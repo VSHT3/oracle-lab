@@ -1,6 +1,7 @@
 //! SPRT match harness: plays colour-swapped opening pairs between NEW and BASE 5DUCI engines,
 //! referees every action with the kairos rules core and stops on a pentanomial GSPRT decision.
 //! sprt --new <cmd> --base <cmd> [--book f | --book-plies N [--book-margin M] [--unpaired]] [--tc B+I[/dD][/tT] [--tc-new B+I...]] [--games-out f]
+//! --nodes N [--nodes-new M]: fixed nodes a move (NEW M of them: what a doubling is worth).
 //! --tc-new: NEW plays on its own clock (time odds, e.g. teacher games), BASE on --tc.
 //! --unpaired: each game of a pair gets its own generated opening (self-play data: identical
 //! deterministic engines would otherwise replay the same game with colours swapped).
@@ -403,7 +404,11 @@ struct Config {
     /// `Name=Value` options set on each engine.
     new_options: Vec<String>,
     base_options: Vec<String>,
+    /// Settings dealt anew to every pair (`--deal`): name and step.
+    deal: Vec<(String, i32)>,
     go: String,
+    /// NEW's own `go` in a node-odds match (`--nodes-new`, with `--nodes`).
+    go_new: Option<String>,
     /// Fixed-node self-play (--nodes N --unpaired): each search gets N +-15% nodes, so games
     /// from the same opening still diverge.
     jitter_nodes: Option<u64>,
@@ -759,7 +764,7 @@ fn play_game(cfg: &Config, procs: &mut [Option<Proc>; 2], op: &Opening, new_firs
                     x ^= x >> 33;
                     format!("go nodes {}", n * 85 / 100 + x % (n * 30 / 100 + 1))
                 }
-                None => cfg.go.clone(),
+                None => cfg.go_new.clone().filter(|_| side == 0).unwrap_or_else(|| cfg.go.clone()),
             },
         };
         let t0 = Instant::now();
@@ -935,11 +940,13 @@ fn main() {
         base_cmd: base_cmd.clone(),
         new_options: args_all(&args, "--new-option"),
         base_options: args_all(&args, "--base-option"),
+        deal: arg(&args, "--deal").map_or(Vec::new(), |d| d.split(',').filter_map(|x| x.split_once(':')).map(|(n, v)| (n.to_string(), v.parse().expect("--deal name:step"))).collect()),
         go: go.clone(),
+        go_new: arg(&args, "--nodes-new").map(|n| format!("go nodes {}", n)),
         jitter_nodes: if unpaired && clock.is_none() { arg(&args, "--nodes").and_then(|v| v.parse().ok()) } else { None },
         clock,
         clock_new,
-        timeout: Duration::from_millis(budget_ms * 4 + 10000),
+        timeout: Duration::from_millis(budget_ms * 4 + 60_000),
         max_actions,
     };
     let lower = (beta / (1.0 - alpha)).ln();
@@ -1027,6 +1034,13 @@ fn main() {
                     let o = &book[order[k % order.len()]];
                     [o, o]
                 };
+                // `--deal "name:step,..."`: every pair NEW plays each setting a step up or down, by a coin of
+                // its own, and BASE the other way: one match reads them all (scripts/deal.py).
+                let coins: Vec<i32> = (0..cfg.deal.len()).map(|i| {
+                    let mut z = (seed << 32 ^ (k as u64) << 8 ^ i as u64).wrapping_add(0x9e3779b97f4a7c15).wrapping_mul(0xbf58476d1ce4e5b9);
+                    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+                    if (z ^ (z >> 31)) >> 40 & 1 == 0 { -1 } else { 1 }
+                }).collect();
                 let mut results = Vec::new();
                 for new_first in [true, false] {
                     let op = ops[!new_first as usize];
@@ -1042,6 +1056,11 @@ fn main() {
                             eprintln!("worker {}: engine failed to start", w);
                             done.store(true, Ordering::SeqCst);
                             return;
+                        }
+                        for (side, p) in procs.iter_mut().flatten().enumerate() {
+                            for ((name, step), c) in cfg.deal.iter().zip(&coins) {
+                                let _ = p.send(&format!("setoption name {} value {}", name, step * c * if side == 0 { 1 } else { -1 }));
+                            }
                         }
                         let mut prog = Progress::default();
                         match play_game(&cfg, &mut procs, op, new_first, &mut prog) {
@@ -1116,7 +1135,8 @@ fn main() {
                         });
                         let _ = writeln!(
                             f,
-                            "{{\"game\":{},\"pair\":{},\"new_first\":{},\"score\":{},\"reason\":\"{}\",\"actions\":{},\"position\":\"{}\",\"book\":{},\"moves\":\"{}\",\"eval_scale\":{},\"evals\":[{}],\"depths\":[{}],\"pv_played\":[{}],\"promo\":{}{}}}",
+                            "{{\"coins\":{:?},\"game\":{},\"pair\":{},\"new_first\":{},\"score\":{},\"reason\":\"{}\",\"actions\":{},\"position\":\"{}\",\"book\":{},\"moves\":\"{}\",\"eval_scale\":{},\"evals\":[{}],\"depths\":[{}],\"pv_played\":[{}],\"promo\":{}{}}}",
+                            coins,
                             2 * k + gi,
                             k,
                             gi == 0,
