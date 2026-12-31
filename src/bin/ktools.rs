@@ -746,6 +746,7 @@ fn main() {
             args.get(6).and_then(|s| s.parse().ok()).unwrap_or(1),
             &mut out,
         ),
+        "judge" => judge(&args[2..], &mut out),
         "smpbench" => smpbench(
             args.get(2).map(|s| s.as_str()).unwrap_or("data/bench_ab.g"),
             args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1000),
@@ -1762,6 +1763,92 @@ mod bench_tests {
 
 /// Lazy SMP scaling: per thread count, total nodes/s and mean depth reached in `ms` per
 /// position, then the time to reach (with depth as the limit) the depth one thread reaches.
+/// `judge games.jsonl count nodes refnodes shard shards`: two sets of knobs (env JA, JB: "1=1,3=2000",
+/// "n=" their nodes) each choose a move at `nodes` in one position a game; where they differ, plain searches of
+/// `refnodes` say what each move is worth. A line per position: game, active timelines, value(A) - value(B)
+/// in winning chances. Read by jr.py. Seen: x1.44 nodes for one side at 200,000 against 600,000 of the
+/// referee reads z 3.1 after 879 positions, about a twelfth of the nodes a match needs for the same margin.
+fn judge(args: &[String], out: &mut impl Write) {
+    use kairos::engine::ab::{AlphaBeta, KNOBS};
+    use kairos::engine::{Limits, OptionValue};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let num = |i: usize| args[i].parse::<usize>().unwrap();
+    let (count, nodes, refnodes, shard, shards) = (num(1), num(2) as u64, num(3) as u64, num(4), num(5));
+    let set = |name: &str| -> (Vec<(usize, i32)>, u64) {
+        let (mut v, mut n) = (Vec::new(), nodes);
+        for kv in std::env::var(name).unwrap_or_default().split(',').filter(|x| !x.is_empty()) {
+            let (k, x) = kv.split_once('=').unwrap();
+            if k == "n" { n = x.parse().unwrap() } else { v.push((k.parse().unwrap(), x.parse().unwrap())) }
+        }
+        (v, n)
+    };
+    let (a, b, plain) = (set("JA"), set("JB"), (Vec::new(), refnodes));
+    // JRAND="16:25,17:250": each of these knobs up by its step in one side and down in the other, by a coin of
+    // its own for each position; the signs end the line. "n:20": the nodes, in percent.
+    let rand: Option<Vec<(String, i32)>> = std::env::var("JRAND").ok().map(|v| v.split(',').map(|x| { let (k, d) = x.split_once(':').unwrap(); (k.to_string(), d.parse().unwrap()) }).collect());
+    let most = std::env::var("JTL").ok().map_or(usize::MAX, |v| v.parse::<usize>().unwrap());
+    let stop = AtomicBool::new(false);
+    // JNETS="a.nnue,b.nnue": A's and B's network; the referee's score is then the mean of a search with each.
+    let nets: Vec<String> = std::env::var("JNETS").ok().map_or_else(Vec::new, |v| v.split(',').map(String::from).collect());
+    let run = |s: &State, cfg: &(Vec<(usize, i32)>, u64), net: usize| {
+        KNOBS.iter().for_each(|k| k.store(0, Ordering::Relaxed));
+        cfg.0.iter().for_each(|&(k, v)| KNOBS[k].store(v, Ordering::Relaxed));
+        let mut e = AlphaBeta::new();
+        e.set_option("Hash", &OptionValue::Int(32));
+        e.set_option("MateVerify", &OptionValue::Str("counted".into()));
+        if let Some(f) = nets.get(net) {
+            assert!(e.set_option("EvalFile", &OptionValue::Str(f.clone())), "{f}");
+        }
+        let act = e.find_best_move(s, &Limits { nodes: Some(cfg.1), ..Default::default() }, &stop, &mut |_| {});
+        (act, e.last_score())
+    };
+    let value = |s: &State, act: &kairos::core::action::Action| -> f64 {
+        let mut c = s.clone();
+        for &m in act.moves() {
+            c.apply_ext::<true>(m);
+        }
+        c.submit::<true>();
+        let one = |net: usize| {
+            let (reply, v) = run(&c, &plain, net);
+            if reply.is_none() { 1.0 } else { 1.0 / (1.0 + (v as f64 / 4370.0).exp()) }
+        };
+        if nets.len() == 2 { (one(0) + one(1)) / 2.0 } else { one(0) }
+    };
+    let text = std::fs::read_to_string(&args[0]).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    for g in (shard..count).step_by(shards) {
+        let line = lines[g % lines.len()];
+        let mut states: Vec<State> = Vec::new();
+        replay_game(line, |s, ev, _| if ev.is_some_and(|e| e.abs() < 9000) && s.active_timelines() <= most { states.push(s.clone()) });
+        if states.is_empty() {
+            continue;
+        }
+        let s = &states[(g / lines.len() * 7 + g * 7919 + 13) % states.len()];
+        let mut h = (g as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h = (h ^ h >> 31).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+        h ^= h >> 29;
+        let (mut a, mut b, mut signs) = (a.clone(), b.clone(), String::new());
+        for (i, (k, step)) in rand.iter().flatten().enumerate() {
+            let up = h >> i & 1 != 0;
+            signs.push(if up { '+' } else { '-' });
+            if k == "n" {
+                let (p, q) = if up { (&mut a, &mut b) } else { (&mut b, &mut a) };
+                p.1 = p.1 * (100 + *step as u64) / 100;
+                q.1 = q.1 * 100 / (100 + *step as u64);
+                continue;
+            }
+            let k = k.parse().unwrap();
+            a.0.push((k, if up { *step } else { -step }));
+            b.0.push((k, if up { -step } else { *step }));
+        }
+        let ((x, _), (y, _)) = (run(s, &a, 0), run(s, &b, 1));
+        let (Some(x), Some(y)) = (x, y) else { continue };
+        let d = if x.moves() == y.moves() { None } else { Some(value(s, &x) - value(s, &y)) };
+        writeln!(out, "{} {} {} {}", g, s.active_timelines(), d.map_or("same".into(), |d| format!("{d:.5}")), signs).unwrap();
+        out.flush().unwrap();
+    }
+}
+
 fn smpbench(path: &str, ms: u64, threads: Vec<usize>, out: &mut impl Write) {
     use kairos::engine::ab::AlphaBeta;
     use kairos::engine::{Limits, OptionValue};

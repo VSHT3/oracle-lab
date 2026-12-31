@@ -1,0 +1,49 @@
+# Judging settings of the engine without games (ktools judge): a push to `judge/<name>` with .github/judge.json.
+name: Judge
+on:
+  push:
+    branches: ['judge/**']
+permissions:
+  contents: read
+env:
+  RUSTFLAGS: -C target-cpu=x86-64-v3
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    outputs:
+      cfg: ${{ steps.cfg.outputs.cfg }}
+      shards: ${{ steps.cfg.outputs.shards }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: cfg
+        run: |
+          echo "cfg=$(jq -c . .github/judge.json)" >> "$GITHUB_OUTPUT"
+          echo "shards=$(jq -c '[range(0; .shards)]' .github/judge.json)" >> "$GITHUB_OUTPUT"
+      - run: cargo build --release --bin ktools && mkdir -p bins && cp target/release/ktools data/judge.jsonl.gz bins/ && cp nets/* bins/ 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        with: { name: bins, path: bins/, retention-days: 1 }
+  judge:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJson(needs.build.outputs.shards) }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: bins, path: bins }
+      - env:
+          CFG: ${{ needs.build.outputs.cfg }}
+        run: |
+          cd bins; chmod +x ktools; gunzip judge.jsonl.gz
+          get() { jq -r ".$1 // \"$2\"" <<< "$CFG"; }
+          n=$(nproc); all=$(( $(get shards 20) * n )); export JRAND="$(get rand '')" JTL="$(get lines 99)" JNETS="$(get nets '')" JA="$(get a '')" JB="$(get b '')"
+          [ -n "$JRAND" ] || unset JRAND; [ -n "$JNETS" ] || unset JNETS
+          for j in $(seq 0 $((n - 1))); do
+            timeout "$(get seconds 3000)" ./ktools judge judge.jsonl 100000000 "$(get nodes 200000)" "$(get ref 600000)" $(( ${{ matrix.shard }} * n + j + $(get from 0) * all )) $all > "../judge_${{ matrix.shard }}_$j.txt" &
+          done; wait || true
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: 'judge-${{ matrix.shard }}', path: 'judge_*.txt', retention-days: 14 }
