@@ -73,9 +73,11 @@ pub const ND: usize = 2 * hce::si::COUNT + 2 * hce::ex::COUNT + 4;
 /// Most features of one board from one view (64 squares, each a piece and an unmoved flag).
 pub const MAX_BOARD_FEATURES: usize = 128;
 /// Layer widths: accumulator (per view), board embedding, head.
-pub const ACC: usize = 128;
+pub const ACC: usize = 256;
 pub const EMB: usize = 32;
-pub const HIDDEN: usize = 32;
+pub const HIDDEN: usize = 64;
+/// A second hidden layer over the first, beside the first's own way to the output.
+pub const DEEP: usize = 32;
 /// Cross checks (`cross_checks`): per role of an active timeline's latest board and side (own, enemy),
 /// the landings that check a royal of another board where the piece can be captured, those where it
 /// cannot, and the pieces that attack one already.
@@ -807,9 +809,9 @@ impl Rows {
     const NONE: Rows = Rows { n: 0, f: [[0; 1664]; 2] };
 }
 
-const MAGIC: &[u8; 8] = b"KNNUE018";
+const MAGIC: &[u8; 8] = b"ORACLE01";
 /// The file's header after `MAGIC` (as u32), which has to match.
-const LAYOUT: [usize; 11] = [NROWS, ACC, EMB, ROLES, ND, HIDDEN, NR, 0, 1, BUCKETS, NL];
+const LAYOUT: [usize; 11] = [NROWS, ACC, EMB, ROLES, ND, HIDDEN, NR, DEEP, 1, BUCKETS, NL];
 const HEADER: usize = 8 + 4 * LAYOUT.len();
 pub const BUCKETS: usize = 4;
 
@@ -856,6 +858,13 @@ pub struct Model {
     out_w: Vec<i32>,
     out_b: Vec<i32>,
     out_q: i32,
+    /// The second hidden layer, per bucket: [hidden][deep] (input-major) and its bias, scaled as the head's;
+    /// its output weights, as `out_w`.
+    deep_w: Vec<i16>,
+    deep_b: Vec<i32>,
+    deep_o: Vec<i32>,
+    /// `deep_w` by pairs of inputs, as `head_p`.
+    deep_p: Vec<i16>,
     /// `l2_w` by groups of inputs: [input / GROUP][emb][GROUP] (one `maddubs` group per output).
     l2_c: Vec<i8>,
     /// `head_w` by pairs of inputs: [input / 2][hidden][2] (one `madd` pair per output).
@@ -918,6 +927,19 @@ fn by_groups(w: &[i8], inputs: usize, outputs: usize) -> Vec<i8> {
     c
 }
 
+/// `w` ([k][inputs][outputs], input-major) by pairs of inputs: [k][inputs / 2][outputs][2].
+fn by_pairs(w: &[i16], inputs: usize, outputs: usize) -> Vec<i16> {
+    let mut c = vec![0; w.len()];
+    for (w, c) in w.chunks_exact(inputs * outputs).zip(c.chunks_exact_mut(inputs * outputs)) {
+        for i in 0..inputs {
+            for j in 0..outputs {
+                c[((i / 2) * outputs + j) * 2 + i % 2] = w[i * outputs + j];
+            }
+        }
+    }
+    c
+}
+
 /// Rounded arithmetic shift right.
 #[inline]
 fn shr_round(x: i64, bits: u32) -> i64 {
@@ -927,7 +949,7 @@ fn shr_round(x: i64, bits: u32) -> i64 {
 impl Model {
     pub fn from_bytes(bytes: &[u8]) -> Result<Model, String> {
         if bytes.len() < HEADER || bytes[..8] != *MAGIC {
-            return Err("not a kairos NNUE file (KNNUE018)".into());
+            return Err("not a kairos NNUE file (ORACLE01)".into());
         }
         let have: Vec<usize> = bytes[8..HEADER].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap()) as usize).collect();
         if have != LAYOUT {
@@ -954,6 +976,9 @@ impl Model {
         let out_w = i32s(take(4 * BUCKETS * HIDDEN)?);
         let out_b = i32s(take(4 * BUCKETS)?);
         let out_q = i32s(take(4)?)[0];
+        let deep_w = i16s(take(2 * BUCKETS * HIDDEN * DEEP)?);
+        let deep_b = i32s(take(4 * BUCKETS * DEEP)?);
+        let deep_o = i32s(take(4 * BUCKETS * DEEP)?);
         if at != bytes.len() {
             return Err("trailing data in NNUE file".into());
         }
@@ -965,7 +990,7 @@ impl Model {
                 return Err(format!("head unit {} can reach {}, past i32", k, bound));
             }
         }
-        Ok(Model { ft_b, att_w, l2_w, l2_b, link_w, link_b, link_c: Vec::new(), dense_m, head_w, head_b, out_w, out_b, out_q, l2_c: Vec::new(), head_p: Vec::new() }.with_layouts())
+        Ok(Model { ft_b, att_w, l2_w, l2_b, link_w, link_b, link_c: Vec::new(), dense_m, head_w, head_b, out_w, out_b, out_q, deep_w, deep_b, deep_o, deep_p: Vec::new(), l2_c: Vec::new(), head_p: Vec::new() }.with_layouts())
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -981,6 +1006,8 @@ impl Model {
         self.dense_m.iter().for_each(|x| b.extend_from_slice(&x.to_le_bytes()));
         self.head_w.iter().for_each(|x| b.extend_from_slice(&x.to_le_bytes()));
         self.head_b.iter().chain(&self.out_w).chain(&self.out_b).chain([&self.out_q]).for_each(|x| b.extend_from_slice(&x.to_le_bytes()));
+        self.deep_w.iter().for_each(|x| b.extend_from_slice(&x.to_le_bytes()));
+        self.deep_b.iter().chain(&self.deep_o).for_each(|x| b.extend_from_slice(&x.to_le_bytes()));
         b
     }
 
@@ -1008,6 +1035,10 @@ impl Model {
             out_w: (0..BUCKETS * HIDDEN).map(|_| r(-200, 200)).collect(),
             out_b: vec![0; BUCKETS],
             out_q: 1 << 14,
+            deep_w: (0..BUCKETS * HIDDEN * DEEP).map(|_| r(-120, 120) as i16).collect(),
+            deep_b: (0..BUCKETS * DEEP).map(|_| r(-8000, 16000)).collect(),
+            deep_o: (0..BUCKETS * DEEP).map(|_| r(-200, 200)).collect(),
+            deep_p: Vec::new(),
             l2_c: Vec::new(),
             head_p: Vec::new(),
         }
@@ -1016,18 +1047,10 @@ impl Model {
 
     /// The kernels' weight layouts (`l2_c`, `head_p`) from the file's.
     fn with_layouts(mut self) -> Model {
-        let hd = HIDDEN;
         self.l2_c = by_groups(&self.l2_w, 2 * ACC, EMB);
         self.link_c = by_groups(&self.link_w, EMB, EMB);
-        self.head_p = vec![0; self.head_w.len()];
-        let size = INPUTS * hd;
-        for k in 0..BUCKETS {
-            for i in 0..INPUTS {
-                for j in 0..hd {
-                    self.head_p[k * size + ((i / 2) * hd + j) * 2 + i % 2] = self.head_w[k * size + i * hd + j];
-                }
-            }
-        }
+        self.head_p = by_pairs(&self.head_w, INPUTS, HIDDEN);
+        self.deep_p = by_pairs(&self.deep_w, HIDDEN, DEEP);
         self
     }
 
@@ -1058,8 +1081,9 @@ impl Model {
         unsafe {
             use std::arch::x86_64::*;
             let row = self.att_w.as_ptr().wrapping_add(f * ACC);
-            _mm_prefetch::<_MM_HINT_T0>(row);
-            _mm_prefetch::<_MM_HINT_T0>(row.wrapping_add(64));
+            for line in 0..ACC / 64 {
+                _mm_prefetch::<_MM_HINT_T0>(row.wrapping_add(64 * line));
+            }
         }
         #[cfg(not(target_arch = "x86_64"))]
         let _ = f;
@@ -1142,24 +1166,27 @@ impl Model {
     fn turn(&self, accs: &mut [i16], from: usize, to: usize, rows: [&[u16]; 2]) {
         #[cfg(target_feature = "avx2")]
         {
-            const N: usize = ACC / 16;
+            // As much of the accumulator at once as stays in registers from its first row to its last.
+            const N: usize = 8;
+            const { assert!(ACC.is_multiple_of(16 * N)) };
             assert!(from + ACC <= accs.len() && to + ACC <= accs.len());
-            // SAFETY: AVX2 is enabled at compile time; the slices taken below hold whole rows. The
-            // accumulator stays in registers from its first row to its last.
-            unsafe {
-                use std::arch::x86_64::*;
-                let mut a: [__m256i; N] = std::array::from_fn(|k| _mm256_loadu_si256(accs.as_ptr().add(from + 16 * k).cast()));
-                for (i, list) in rows.into_iter().enumerate() {
-                    for &f in list {
-                        let row = self.att_w[f as usize * ACC..][..ACC].as_ptr();
-                        for (k, a) in a.iter_mut().enumerate() {
-                            let w = _mm256_cvtepi8_epi16(_mm_loadu_si128(row.add(16 * k).cast()));
-                            *a = if i == 0 { _mm256_add_epi16(*a, w) } else { _mm256_sub_epi16(*a, w) };
+            for part in (0..ACC).step_by(16 * N) {
+                // SAFETY: AVX2 is enabled at compile time; the slices taken below hold whole rows.
+                unsafe {
+                    use std::arch::x86_64::*;
+                    let mut a: [__m256i; N] = std::array::from_fn(|k| _mm256_loadu_si256(accs.as_ptr().add(from + part + 16 * k).cast()));
+                    for (i, list) in rows.into_iter().enumerate() {
+                        for &f in list {
+                            let row = self.att_w[f as usize * ACC..][..ACC].as_ptr().add(part);
+                            for (k, a) in a.iter_mut().enumerate() {
+                                let w = _mm256_cvtepi8_epi16(_mm_loadu_si128(row.add(16 * k).cast()));
+                                *a = if i == 0 { _mm256_add_epi16(*a, w) } else { _mm256_sub_epi16(*a, w) };
+                            }
                         }
                     }
-                }
-                for (k, &a) in a.iter().enumerate() {
-                    _mm256_storeu_si256(accs.as_mut_ptr().add(to + 16 * k).cast(), a);
+                    for (k, &a) in a.iter().enumerate() {
+                        _mm256_storeu_si256(accs.as_mut_ptr().add(to + part + 16 * k).cast(), a);
+                    }
                 }
             }
         }
@@ -1265,7 +1292,15 @@ impl Model {
         sum.copy_from_slice(&self.head_b[k * hd..(k + 1) * hd]);
         kernels::pairs(x, &self.head_p[k * size..(k + 1) * size], sum);
         let mut out = self.out_b[k] as i64;
-        for (&s, &w) in sum.iter().zip(&self.out_w[k * hd..(k + 1) * hd]) {
+        let mut h = [0i16; HIDDEN];
+        for ((h, &s), &w) in h.iter_mut().zip(sum.iter()).zip(&self.out_w[k * hd..(k + 1) * hd]) {
+            *h = (s >> HEAD_SHIFT).clamp(0, ONE) as i16;
+            out += *h as i64 * w as i64;
+        }
+        let mut sum = [0i32; DEEP];
+        sum.copy_from_slice(&self.deep_b[k * DEEP..(k + 1) * DEEP]);
+        kernels::pairs(&h, &self.deep_p[k * HIDDEN * DEEP..(k + 1) * HIDDEN * DEEP], &mut sum);
+        for (&s, &w) in sum.iter().zip(&self.deep_o[k * DEEP..(k + 1) * DEEP]) {
             out += (s >> HEAD_SHIFT).clamp(0, ONE) as i64 * w as i64;
         }
         shr_round(out * self.out_q as i64, FIX) as i32
