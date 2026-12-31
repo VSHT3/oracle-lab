@@ -1,0 +1,62 @@
+# A match between two versions of the engine, in shards on GitHub's runners. A push to a branch
+# `test/<name>` whose .github/lab.json names the old version plays it; the shards' games are its artifacts.
+name: Match
+on:
+  push:
+    branches: ['test/**']
+permissions:
+  contents: read
+env:
+  RUSTFLAGS: -C target-cpu=x86-64-v3
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    outputs:
+      cfg: ${{ steps.cfg.outputs.cfg }}
+      shards: ${{ steps.cfg.outputs.shards }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - id: cfg
+        run: |
+          echo "cfg=$(jq -c . .github/lab.json)" >> "$GITHUB_OUTPUT"
+          echo "shards=$(jq -c '[range(1; (.shards // 20) + 1)]' .github/lab.json)" >> "$GITHUB_OUTPUT"
+      - run: |
+          mkdir -p bins
+          old=$(jq -r .old .github/lab.json)
+          cargo build --release --bin kairos --bin sprt
+          cp target/release/sprt bins/sprt; cp target/release/kairos bins/new
+          git worktree add ../old "$old"
+          (cd ../old && cargo build --release --bin kairos --target-dir ../old-target) && cp ../old-target/release/kairos bins/old
+          if cmp -s bins/new bins/old && [ "$(jq -r '.new_args // ""' .github/lab.json)" = "$(jq -r '.old_args // ""' .github/lab.json)" ]; then echo "::error::the same engine twice"; exit 1; fi
+      - uses: actions/upload-artifact@v4
+        with: { name: bins, path: bins/, retention-days: 1 }
+  play:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJson(needs.build.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { sparse-checkout: 'data/books/', sparse-checkout-cone-mode: false }
+      - uses: actions/download-artifact@v4
+        with: { name: bins, path: bins }
+      - env:
+          CFG: ${{ needs.build.outputs.cfg }}
+        run: |
+          chmod +x bins/*
+          get() { jq -r ".$1 // \"$2\"" <<< "$CFG"; }
+          th=$(get threads 1); conc=$(( $(nproc) / th )); [ "$conc" -ge 1 ] || conc=1
+          per=$(( ($(get games 6000) / $(get shards 20) + 1) / 2 * 2 ))
+          opts=(); for o in $(get new_args); do opts+=(--new-option "$o"); done; for o in $(get old_args); do opts+=(--base-option "$o"); done
+          [ "$th" -gt 1 ] && opts+=(--new-option "Threads=$th" --base-option "Threads=$th")
+          ./bins/sprt --new "$PWD/bins/new" --base "$PWD/bins/old" --book "$(get book data/books/mixed.g)" --$(get tc 'tc 10+0.1') "${opts[@]}" \
+            --concurrency "$conc" --compact --seed "$(( ${{ matrix.shard }} + $(get seed 0) ))" --elo0=-200 --elo1=200 \
+            --min-games "$per" --max-games "$per" --max-seconds "$(get seconds 3600)" --games-out "shard_${{ matrix.shard }}.jsonl" | tail -8
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: 'shard-${{ matrix.shard }}', path: 'shard_*.jsonl', retention-days: 14 }

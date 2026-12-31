@@ -1,0 +1,19 @@
+/target
+/target-*
+/games
+/baseline
+*.exe
+*.pdb
+*.log
+*.jsonl
+# Other engines kept locally for reference and comparison
+/5dchess_engine
+/VibeDAI
+/oracle
+# Web build outputs (built by kairos-web / scripts/web.sh)
+/web/wasm/target
+/web/static/kairos.wasm
+!/tests/data/**
+# Game records bundled with the static site (web/games)
+!/web/games/**
+/target-pages

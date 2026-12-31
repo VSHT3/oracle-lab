@@ -1,0 +1,54 @@
+[package]
+name = "kairos"
+version = "3.4.2"
+edition = "2024"
+description = "A 5D Chess With Multiverse Time Travel engine"
+license = "GPL-3.0-only"
+
+[lib]
+name = "kairos"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kairos"
+path = "src/bin/kairos.rs"
+
+[[bin]]
+name = "ktools"
+path = "src/bin/ktools.rs"
+
+[[bin]]
+name = "sprt"
+path = "src/bin/sprt.rs"
+
+[[bin]]
+name = "tune"
+path = "src/bin/tune.rs"
+
+[features]
+prof = []
+# The site's rule variants (Atomic, Duck, Hex: src/variant). Off, the build has no trace of them;
+# on, it only adds that module and its API commands (the standard engine is the same code).
+variants = []
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = false
+
+# Fast to build, still optimized: `cargo test`, tools and experiments.
+[profile.dev]
+opt-level = 3
+debug = false
+incremental = true
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.profiling]
+inherits = "release"
+debug = true
