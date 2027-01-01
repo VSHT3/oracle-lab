@@ -29,7 +29,7 @@ jobs:
           cp target/release/sprt bins/sprt; cp target/release/kairos bins/new
           git worktree add ../old "$old"
           (cd ../old && cargo build --release --bin kairos --target-dir ../old-target) && cp ../old-target/release/kairos bins/old
-          if cmp -s bins/new bins/old && [ "$(jq -r '.new_args // ""' .github/lab.json)" = "$(jq -r '.old_args // ""' .github/lab.json)" ]; then echo "::error::the same engine twice"; exit 1; fi
+          if [ -z "$(jq -r '.deal // ""' .github/lab.json)" ] && cmp -s bins/new bins/old && [ "$(jq -r '.new_args // ""' .github/lab.json)" = "$(jq -r '.old_args // ""' .github/lab.json)" ]; then echo "::error::the same engine twice"; exit 1; fi
       - uses: actions/upload-artifact@v4
         with: { name: bins, path: bins/, retention-days: 1 }
   play:
@@ -53,6 +53,7 @@ jobs:
           th=$(get threads 1); conc=$(( $(nproc) / th )); [ "$conc" -ge 1 ] || conc=1
           per=$(( ($(get games 6000) / $(get shards 20) + 1) / 2 * 2 ))
           opts=(); for o in $(get new_args); do opts+=(--new-option "$o"); done; for o in $(get old_args); do opts+=(--base-option "$o"); done
+          [ -n "$(get deal '')" ] && opts+=(--deal "$(get deal '')")
           [ "$th" -gt 1 ] && opts+=(--new-option "Threads=$th" --base-option "Threads=$th")
           ./bins/sprt --new "$PWD/bins/new" --base "$PWD/bins/old" --book "$(get book data/books/mixed.g)" --$(get tc 'tc 10+0.1') "${opts[@]}" \
             --concurrency "$conc" --compact --seed "$(( ${{ matrix.shard }} + $(get seed 0) ))" --elo0=-200 --elo1=200 \
