@@ -41,25 +41,26 @@ fn search(b: &Board, c: bool, alpha: i32, beta: i32, depth: i32, height: i32, va
     // (ordering key, from, to, gain, promotes)
     let mut moves = [const { std::mem::MaybeUninit::<(i32, i32, i32, i32, bool)>::uninit() }; 64];
     let mut n = 0;
-    for from in marked_pos(mine) {
+    // The pawns that capture or promote; most do neither.
+    let pawns = b.lpawn() & mine;
+    let ahead = |x: Bitboard| if c { shift_south(x) } else { shift_north(x) };
+    let behind = |x: Bitboard| if c { shift_north(x) } else { shift_south(x) };
+    let takers = behind(shift_west(theirs) | shift_east(theirs));
+    let promoting = behind(ahead(pawns) & !occ & 0xffu64 << (8 * last_rank));
+    for from in marked_pos(mine & (!b.lpawn() | takers | promoting)) {
         let z = pmask(from);
-        let pawn = b.lpawn() & z != 0;
-        let mut att = 0;
-        if pawn {
-            att |= if c { black_pawn_attack(from) } else { white_pawn_attack(from) };
-        }
-        if b.lknight() & z != 0 {
-            att |= knight_attack(from);
-        }
-        if b.lking() & z != 0 {
-            att |= king_attack(from);
-        }
-        if b.lrook() & z != 0 {
-            att |= rook_attack(from, occ);
-        }
-        if b.lbishop() & z != 0 {
-            att |= bishop_attack(from, occ);
-        }
+        let pawn = pawns & z != 0;
+        let att = if pawn {
+            if c { black_pawn_attack(from) } else { white_pawn_attack(from) }
+        } else if (b.lrook() | b.lbishop()) & z != 0 {
+            (if b.lrook() & z != 0 { rook_attack(from, occ) } else { 0 }) | (if b.lbishop() & z != 0 { bishop_attack(from, occ) } else { 0 })
+        } else if b.lknight() & z != 0 {
+            knight_attack(from)
+        } else if b.lking() & z != 0 {
+            king_attack(from)
+        } else {
+            0
+        };
         let mut targets = att & theirs;
         if pawn {
             // Quiet promotions.

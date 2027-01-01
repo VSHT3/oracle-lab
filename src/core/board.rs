@@ -341,12 +341,9 @@ impl Board {
     #[inline(always)]
     pub fn transfer(&mut self, from: i32, to: i32) {
         let (zf, zt) = (pmask(from), pmask(to));
+        // (Without a branch, as vectors.)
         for bb in self.bbs.iter_mut() {
-            let had = *bb & zf != 0;
-            *bb &= !(zf | zt);
-            if had {
-                *bb |= zt;
-            }
+            *bb = *bb & !(zf | zt) | (*bb >> from & 1) << to;
         }
         self.umove_mask &= !(zf | zt);
     }
@@ -355,12 +352,9 @@ impl Board {
     /// Same result as `set_piece(to, src.get_piece(from))`.
     #[inline(always)]
     pub fn place_from(&mut self, to: i32, src: &Board, from: i32) {
-        let (zf, zt) = (pmask(from), pmask(to));
+        let zt = pmask(to);
         for (bb, sb) in self.bbs.iter_mut().zip(src.bbs.iter()) {
-            *bb &= !zt;
-            if sb & zf != 0 {
-                *bb |= zt;
-            }
+            *bb = *bb & !zt | (sb >> from & 1) << to;
         }
         self.umove_mask &= !zt;
     }

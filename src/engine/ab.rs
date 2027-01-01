@@ -149,6 +149,10 @@ const LONE_MEMO_BITS: u32 = 14;
 /// Slots of `AlphaBeta::lone_checks`, log2.
 const LONE_CHECK_BITS: u32 = 12;
 const LMR_MIN_DEPTH: i32 = 3;
+/// Depth from which threads share out a node's actions (see `TtTable::busy`).
+const SPLIT_MIN_DEPTH: i32 = 2;
+/// Nodes between two looks at whether another thread has settled an action on the line.
+const SPLIT_CHECK_NODES: u64 = 8;
 const LMR_MIN_INDEX: usize = 4;
 /// Late-move reductions: a ply more or less per this much the static evaluation after the action
 /// is below or above alpha (see `negamax`).
@@ -970,43 +974,115 @@ fn select_best_thread(results: &[ThreadResult]) -> usize {
 const KNOWN_EVAL: u8 = 1;
 const KNOWN_CHECK: u8 = 2;
 const IN_CHECK: u8 = 4;
-const KNOWN_BITS: u32 = 16;
+/// Slots of `KnownCache`, log2 (16 MB): fewer forget most positions between two depths of a search.
+const KNOWN_BITS: u32 = 20;
 
-#[derive(Clone, Copy, Default)]
-struct KnownSlot {
-    key: u64,
-    eval: i32,
-    flags: u8,
-}
-
-/// Static evaluation and in-check status by position hash (direct-mapped; a hit is a full
-/// key match, as in the transposition table).
+/// Static evaluation and in-check status by position hash (direct-mapped; a hit is a full key match,
+/// as in the transposition table): of the position alone, so kept from search to search and shared by
+/// every thread. A slot is the evaluation and, above it, the flags, after the key xored with them, so
+/// that one torn between two threads never matches.
 struct KnownCache {
-    slots: Vec<KnownSlot>,
+    slots: Vec<[AtomicU64; 2]>,
 }
 
 impl KnownCache {
     fn new() -> Self {
-        KnownCache { slots: vec![KnownSlot::default(); 1 << KNOWN_BITS] }
+        KnownCache { slots: (0..1usize << KNOWN_BITS).map(|_| Default::default()).collect() }
+    }
+
+    /// What is known of the position `key`: its evaluation (if `KNOWN_EVAL`) and the flags.
+    #[inline(always)]
+    fn get(&self, key: u64) -> (i32, u8) {
+        let [k, d] = &self.slots[(key >> (64 - KNOWN_BITS)) as usize];
+        let d = d.load(Ordering::Relaxed);
+        if k.load(Ordering::Relaxed) ^ d == key { (d as i32, (d >> 32) as u8) } else { (0, 0) }
     }
 
     #[inline(always)]
-    fn slot(&self, key: u64) -> usize {
-        (key >> (64 - KNOWN_BITS)) as usize
+    fn set(&self, key: u64, eval: i32, flags: u8) {
+        let [k, d] = &self.slots[(key >> (64 - KNOWN_BITS)) as usize];
+        let data = eval as u32 as u64 | (flags as u64) << 32;
+        k.store(key ^ data, Ordering::Relaxed);
+        d.store(data, Ordering::Relaxed);
     }
 
-    /// Update slot `i` for `key` (starting it afresh when it held another position).
-    #[inline(always)]
-    fn store(&mut self, i: usize, key: u64, f: impl FnOnce(&mut KnownSlot)) {
-        let e = &mut self.slots[i];
-        if e.key != key || e.flags == 0 {
-            *e = KnownSlot { key, eval: 0, flags: 0 };
+    fn clear(&self) {
+        self.slots.iter().flatten().for_each(|x| x.store(0, Ordering::Relaxed));
+    }
+}
+
+/// An action searched while other threads may be at the same node or action (see `AlphaBeta::splits`).
+#[derive(Clone, Copy)]
+struct Split {
+    ply: usize,
+    /// The node, the depth its entry has in the table and the one it was asked for.
+    key: u64,
+    depth: i32,
+    asked: i32,
+    alpha: i32,
+    beta: i32,
+    /// The action's `busy_key`.
+    action: u64,
+}
+
+/// What the cutoffs taught of moves, read and updated by every search thread: with tables of their
+/// own the threads ordered, reduced and left out other actions, so that much of what each searched
+/// was no use to the rest. (Two updates of a slot at once may lose one.)
+#[derive(Default)]
+struct Learned {
+    /// The butterfly history (`history_index`).
+    history: Vec<std::sync::atomic::AtomicI32>,
+    /// Capture history (`cap_index`): how often a capture cut, for ordering captures.
+    captures: Vec<std::sync::atomic::AtomicI32>,
+    /// Continuation history: by follow-up (1 or 2 plies back), side to move, the follow-up
+    /// key of that earlier action and the follow-up key of a quiet semimove.
+    cont: Vec<std::sync::atomic::AtomicI16>,
+    /// The semimove of the last cutting action per exact board, see `AlphaBeta::board_reply`: the
+    /// `board_key` of the board it left, xored with the move (so a torn entry never matches), and
+    /// the move.
+    cuts: Vec<[AtomicU64; 2]>,
+    /// The last two actions that cut after an opponent's action, by that action's follow-up key and
+    /// the side to move (Stockfish's countermoves), see `AlphaBeta::counter_slot`. Their turns count
+    /// from the present: the same answer a turn later in the line is the same move on a later board.
+    counters: Vec<std::sync::Mutex<[Option<MoveSeq>; 2]>>,
+}
+
+impl Learned {
+    fn new() -> Learned {
+        fn zeros<T: Default>(n: usize) -> Vec<T> {
+            (0..n).map(|_| T::default()).collect()
         }
-        f(e);
+        Learned { history: zeros(4 << 16), captures: zeros(2 << 16), cont: zeros(4 << (2 * KEY_BITS)), cuts: zeros(BOARD_CUTS), counters: zeros(2 << KEY_BITS) }
     }
 
-    fn clear(&mut self) {
-        self.slots.fill(KnownSlot::default());
+    fn clear(&self) {
+        self.history.iter().chain(&self.captures).for_each(|h| h.store(0, Ordering::Relaxed));
+        self.cont.iter().for_each(|h| h.store(0, Ordering::Relaxed));
+        self.cuts.iter().flatten().for_each(|c| c.store(0, Ordering::Relaxed));
+        self.counters.iter().for_each(|c| *c.lock().expect("no thread panics holding it") = [None, None]);
+    }
+
+    /// The move that cut last from the board with key `k`.
+    #[inline]
+    fn cut(&self, k: u64) -> Option<FullMove> {
+        let e = &self.cuts[k as usize & (BOARD_CUTS - 1)];
+        let m = e[1].load(Ordering::Relaxed);
+        (e[0].load(Ordering::Relaxed) ^ m == k).then(|| FullMove { from: crate::core::vec4::Vec4((m >> 32) as u32), to: crate::core::vec4::Vec4(m as u32) })
+    }
+
+    #[inline]
+    fn set_cut(&self, k: u64, m: &FullMove) {
+        let e = &self.cuts[k as usize & (BOARD_CUTS - 1)];
+        let m = (m.from.0 as u64) << 32 | m.to.0 as u64;
+        e[0].store(k ^ m, Ordering::Relaxed);
+        e[1].store(m, Ordering::Relaxed);
+    }
+
+    /// Gravity update of `slot` by `b`.
+    #[inline]
+    fn learn(slot: &std::sync::atomic::AtomicI32, b: i32) {
+        let h = slot.load(Ordering::Relaxed);
+        slot.store(h + b - h * b.abs() / HISTORY_MAX, Ordering::Relaxed);
     }
 }
 
@@ -1021,17 +1097,10 @@ pub struct AlphaBeta {
     local_vals1: super::local::Values,
     /// Shared with the helper threads.
     tt: Arc<TtTable>,
-    history: Vec<i32>,
+    learned: Arc<Learned>,
     killers: Vec<[Option<MoveSeq>; 2]>,
     /// Per ply: the last capturing action that cut, tried after the killers.
     cap_killers: Vec<Option<MoveSeq>>,
-    /// The last two actions that cut after an opponent's action, by that action's follow-up key and
-    /// the side to move (Stockfish's countermoves), see `counter_slot`. Their turns count from the
-    /// present: the same answer a turn later in the line is the same move on a later board.
-    counters: Vec<[Option<MoveSeq>; 2]>,
-    /// The semimove of the last cutting action per exact board (`board_key` of the board it
-    /// left), see `board_reply`.
-    board_cuts: Vec<(u64, FullMove)>,
     /// Per ply: the last evasion that failed high in quiescence (tried before building).
     qkillers: Vec<Option<MoveSeq>>,
     nodes: u64,
@@ -1050,14 +1119,9 @@ pub struct AlphaBeta {
     /// The semimoves of the quiet actions searched at each ply's node so far (penalized when
     /// another action cuts; see `TriedQuiets`).
     quiets: Vec<TriedQuiets>,
-    /// Capture history (indexed as `history`): how often a capture cut, for ordering captures.
-    cap_history: Vec<i32>,
     /// The butterfly history's half for the node being searched: 1 << 17 in check (evasions
     /// learn apart from ordinary moves), else 0. Set on entry, restored on return.
     hist_chk: usize,
-    /// Continuation history: by follow-up (1 or 2 plies back), side to move, the follow-up
-    /// key of that earlier action and the follow-up key of a quiet semimove.
-    cont_history: Vec<i16>,
     /// Per ply: the follow-up key (`action_key`) of the action searched from that ply.
     prev_keys: Vec<u16>,
     /// Per ply: the node's static evaluation (`i32::MIN` in check).
@@ -1074,12 +1138,17 @@ pub struct AlphaBeta {
     /// threads, one line; else past any depth), and whether that ended it.
     shared_depth: i32,
     overtaken: bool,
+    /// The late actions on the current line that other threads may finish, or refute the node of,
+    /// before this one: then it goes back to there (`unwind`: the ply whose `negamax` returns
+    /// this score) instead of finishing what is no longer needed.
+    splits: Vec<Split>,
+    unwind: Option<(usize, i32, bool)>,
     /// Whether the position the next `negamax` call searches is in check, when known.
     known_check: Option<bool>,
     /// Calls of `check_abort` (see there).
     clock_skips: u32,
     /// Static evaluations and in-check status of recently seen positions.
-    known: KnownCache,
+    known: Arc<KnownCache>,
     /// `local::best_capture` of recently seen boards, by their `board_key` (direct-mapped; a
     /// hit is a full key match).
     gain_memo: Vec<(u64, i32, Option<(u8, u8)>)>,
@@ -1353,18 +1422,17 @@ fn exchange_loss(b: &Board, to: i32, player: bool, mover_value: i32) -> i32 {
 #[inline]
 /// History slot of a move by `black` (or white) of piece kind `mover` (colour-normalized).
 fn history_index_of(mover: Piece, m: &FullMove, black: bool) -> usize {
-    let pc = mover as usize;
+    // (The squares of a piece's moves side by side: a node reads those of all its moves.)
     let d = m.to - m.from;
-    let k = (pc * 64 + m.to.xy() as usize) * 16 + (((d.t() + 2).clamp(0, 3)) * 4 + (d.l().signum() + 1)) as usize;
-    (k & 0xffff) | (black as usize) << 16
+    let by = (((d.t() + 2).clamp(0, 3)) * 4 + (d.l().signum() + 1)) as usize;
+    ((black as usize) << 10 | by << 6 | mover as usize & 63) << 6 | m.to.xy() as usize
 }
 
 /// The capture history's index of `mover` taking `victim` with `m` (Stockfish keys it by the
 /// captured piece: the same square on another board holds another victim).
 fn cap_index_of(mover: Piece, victim: Piece, m: &FullMove, black: bool) -> usize {
     let travel = (m.from.tl() != m.to.tl()) as usize;
-    let k = (((mover as usize * 64 + m.to.xy() as usize) * 16 + piece_slot(victim)) * 2) + travel;
-    (k & 0xffff) | (black as usize) << 16
+    ((black as usize) << 10 | travel << 9 | piece_slot(victim) << 5 | mover as usize & 31) << 6 | m.to.xy() as usize
 }
 
 fn cap_index(s: &State, m: &FullMove) -> usize {
@@ -1560,6 +1628,61 @@ struct PhysStatic {
     physical_check: bool,
 }
 
+/// Where a piece moved on a board gives check on it, by what it moves as.
+struct CheckSquares {
+    rook: Bitboard,
+    bishop: Bitboard,
+    knight: Bitboard,
+    king: Bitboard,
+    pawn: Bitboard,
+    /// The pieces alone between a slider of their side and an enemy royal.
+    blockers: Bitboard,
+}
+
+impl CheckSquares {
+    /// For `player`'s moves on `b`; none with an enemy royal attacked on it already.
+    fn of(b: &Board, player: bool) -> Option<CheckSquares> {
+        use crate::core::bitboard::{bishop_attack, black_pawn_attack, king_attack, knight_attack, rook_attack, white_pawn_attack, BETWEEN};
+        let mut c = CheckSquares { rook: 0, bishop: 0, knight: 0, king: 0, pawn: 0, blockers: 0 };
+        let (occ, mine) = (b.occupied(), b.hostile(!player));
+        for k in marked_pos(b.royal() & b.hostile(player)) {
+            if b.is_under_attack(k, !player) {
+                return None;
+            }
+            c.rook |= rook_attack(k, occ);
+            c.bishop |= bishop_attack(k, occ);
+            c.knight |= knight_attack(k);
+            c.king |= king_attack(k);
+            c.pawn |= if player { white_pawn_attack(k) } else { black_pawn_attack(k) };
+            for q in marked_pos((rook_attack(k, 0) & b.lrook() | bishop_attack(k, 0) & b.lbishop()) & mine) {
+                let between = BETWEEN[k as usize][q as usize] & occ;
+                if between.count_ones() == 1 {
+                    c.blockers |= between;
+                }
+            }
+        }
+        Some(c)
+    }
+
+    /// Whether the move `m` (board after it: `b`) gives check on its board; none where more than one
+    /// piece changes, or the moved one, or it may uncover a check.
+    #[inline]
+    fn gives(&self, b: &Board, m: &FullMove, mover: Piece, victim: Piece, s: &State) -> Option<bool> {
+        let (from, to) = (m.from.xy(), m.to.xy());
+        let pawn = mover == PAWN_W || mover == BRAWN_W;
+        let special = if pawn {
+            m.to.y() == promotion_rank(s.get_board_size().1, s.get_present().1) || (victim != NO_PIECE && s.board(m.to.l(), m.to.t(), s.get_present().1).occupied() >> to & 1 == 0)
+        } else {
+            mover == KING_W && (m.from.x() - m.to.x()).abs() > 1
+        };
+        if special || self.blockers >> from & 1 != 0 {
+            return None;
+        }
+        let hits = b.lrook() & self.rook | b.lbishop() & self.bishop | b.lknight() & self.knight | b.lking() & self.king | b.lpawn() & self.pawn;
+        Some(hits >> to & 1 != 0)
+    }
+}
+
 #[derive(Default)]
 struct PhysStaticSlot {
     tag: (u64, u64),
@@ -1613,22 +1736,20 @@ struct NodeBufs {
 
 impl AlphaBeta {
     pub fn new() -> Self {
-        Self::with_tt(Arc::new(TtTable::new(DEFAULT_HASH_MB)))
+        Self::with_tables(Arc::new(TtTable::new(DEFAULT_HASH_MB)), KnownCache::new(), Learned::new())
     }
 
-    fn with_tt(tt: Arc<TtTable>) -> Self {
+    fn with_tables(tt: Arc<TtTable>, known: KnownCache, learned: Learned) -> Self {
         let hce = hce::tuned_weights();
         AlphaBeta {
             local_vals: super::local::values_from(&hce[hce::fi::MAT_A..hce::fi::MAT_A + 10]),
             local_vals1: super::local::values_lone(&hce),
             hce,
             tt,
-            history: vec![0; 4 << 16],
+            learned: Arc::new(learned),
             hist_chk: 0,
             killers: vec![[None, None]; MAX_PLY + 1],
             cap_killers: vec![None; MAX_PLY + 1],
-            counters: vec![[None, None]; 2 << KEY_BITS],
-            board_cuts: vec![(0, FullMove { from: crate::core::vec4::Vec4(0), to: crate::core::vec4::Vec4(0) }); BOARD_CUTS],
             qkillers: vec![None; MAX_PLY + 1],
             nodes: 0,
             deadline: None,
@@ -1640,8 +1761,6 @@ impl AlphaBeta {
             excl_key: 0,
             null_child: usize::MAX,
             quiets: vec![TriedQuiets::default(); MAX_PLY + 1],
-            cap_history: vec![0; 2 << 16],
-            cont_history: vec![0; 4 << (2 * KEY_BITS)],
             prev_keys: vec![NO_KEY; MAX_PLY + 2],
             node_eval: vec![i32::MIN; MAX_PLY + 3],
             tacticals: vec![TriedCaptures::default(); MAX_PLY + 1],
@@ -1650,9 +1769,11 @@ impl AlphaBeta {
             phys_static: std::cell::RefCell::new(Vec::new()),
             shared_depth: i32::MAX,
             overtaken: false,
+            splits: Vec::new(),
+            unwind: None,
             known_check: None,
             clock_skips: 0,
-            known: KnownCache::new(),
+            known: Arc::new(known),
             gain_memo: vec![(0, 0, None); 1 << GAIN_MEMO_BITS],
             mated_memo: vec![0; 1 << MATED_MEMO_BITS],
             lone_buf: CheckBuf::default(),
@@ -1705,10 +1826,9 @@ impl AlphaBeta {
     fn static_eval(&mut self, s: &State) -> i32 {
         let _prof = crate::misc::prof::scope(9);
         let key = s.hash();
-        let i = self.known.slot(key);
-        let e = self.known.slots[i];
-        if e.key == key && e.flags & KNOWN_EVAL != 0 {
-            return e.eval;
+        let (known, flags) = self.known.get(key);
+        if flags & KNOWN_EVAL != 0 {
+            return known;
         }
         // The network's share of the evaluation (`EvalBlend`), at full strength with one loaded.
         let blend = if self.skill_level == 8 && self.nnue.is_some() { self.nnue_blend } else { 0 };
@@ -1727,10 +1847,7 @@ impl AlphaBeta {
         };
         let v = v + Self::present_behind(s) + Self::locked(s);
         let v = if Self::movable_material(s) { v } else { v / NO_MATERIAL_DIV };
-        self.known.store(i, key, |e| {
-            e.eval = v;
-            e.flags |= KNOWN_EVAL;
-        });
+        self.known.set(key, v, flags | KNOWN_EVAL);
         v
     }
 
@@ -1856,13 +1973,12 @@ impl AlphaBeta {
     fn in_check(&mut self, s: &State) -> bool {
         let _prof = crate::misc::prof::scope(10);
         let key = s.hash();
-        let i = self.known.slot(key);
-        let e = self.known.slots[i];
-        if e.key == key && e.flags & KNOWN_CHECK != 0 {
-            return e.flags & IN_CHECK != 0;
+        let (eval, flags) = self.known.get(key);
+        if flags & KNOWN_CHECK != 0 {
+            return flags & IN_CHECK != 0;
         }
         let c = s.has_phantom_check();
-        self.known.store(i, key, |e| e.flags |= KNOWN_CHECK | if c { IN_CHECK } else { 0 });
+        self.known.set(key, eval, flags | KNOWN_CHECK | if c { IN_CHECK } else { 0 });
         c
     }
 
@@ -1896,6 +2012,9 @@ impl AlphaBeta {
         } else if self.smp && self.tt.done_depth.load(Ordering::Relaxed) >= self.shared_depth {
             self.overtaken = true;
             self.aborted = true;
+        } else if self.smp && !self.splits.is_empty() && self.nodes.is_multiple_of(SPLIT_CHECK_NODES) {
+            self.unwind = self.settled_split();
+            self.aborted = self.unwind.is_some();
         }
         self.aborted
     }
@@ -1903,7 +2022,7 @@ impl AlphaBeta {
     /// Ordering score of one HC coordinate.
     /// Ordering score of one HC coordinate; `history` overrides the history table's value.
     /// The board-only part of a physical coordinate's `coord_score`.
-    fn phys_static(s: &State, info: &HcInfo, n: usize, i: Index) -> PhysStatic {
+    fn phys_static(s: &State, info: &HcInfo, n: usize, i: Index, checks: Option<&CheckSquares>) -> PhysStatic {
         let Entry::Physical { m, b, mover, victim, .. } = info.entry(n, i) else { unreachable!("physical coordinate") };
         let (mover, victim) = (*mover, *victim);
         let mut base = -22 * exchange_loss(b, m.to.xy(), s.get_present().1, piece_value(mover));
@@ -1918,7 +2037,7 @@ impl AlphaBeta {
         }
         // (A capture's slot is its capture-history index, see `cap_index_of`.)
         let history = if victim != NO_PIECE { cap_index_of(mover, victim, m, s.get_present().1) } else { history_index_of(mover, m, s.get_present().1) };
-        PhysStatic { base, history: history as u32, follow: follow_key(mover, m), capture: victim != NO_PIECE, physical_check: has_physical_check(b, !s.get_present().1) }
+        PhysStatic { base, history: history as u32, follow: follow_key(mover, m), capture: victim != NO_PIECE, physical_check: checks.and_then(|c| c.gives(b, m, mover, victim, s)).unwrap_or_else(|| has_physical_check(b, !s.get_present().1)) }
     }
 
     /// `quiet_value` averaged over the semimoves of a quiet action.
@@ -1931,7 +2050,7 @@ impl AlphaBeta {
     /// history under the node's rows `cont`.
     #[inline]
     fn quiet_value(&self, mover: Piece, m: &FullMove, black: bool, cont: [u32; 2]) -> i32 {
-        self.history[history_index_of(mover, m, black) | self.hist_chk] + self.cont_score(cont, follow_key(mover, m))
+        self.learned.history[history_index_of(mover, m, black) | self.hist_chk].load(Ordering::Relaxed) + self.cont_score(cont, follow_key(mover, m))
     }
 
     /// Weighted continuation history of the semimove with follow-up key `key`.
@@ -1940,7 +2059,7 @@ impl AlphaBeta {
         let mut sc = 0;
         for (k, &row) in cont.iter().enumerate() {
             if row != NO_ROW {
-                sc += self.cont_history[row as usize | key as usize] as i32 * CONT_WEIGHTS[k];
+                sc += self.learned.cont[row as usize | key as usize].load(Ordering::Relaxed) as i32 * CONT_WEIGHTS[k];
             }
         }
         sc / (1024 * CONT_DIV)
@@ -1973,7 +2092,7 @@ impl AlphaBeta {
                 // piece sink on their board, so best-first combinations avoid them.
                 let mut sc = -22 * exchange_loss(b, m.to.xy(), s.get_present().1, piece_value(mover));
                 if victim != NO_PIECE {
-                    sc += 10_000 + 10 * piece_value(victim) - piece_value(mover) / 10 + self.cap_history[cap_index_of(mover, victim, m, s.get_present().1)] * 2 / 5;
+                    sc += 10_000 + 10 * piece_value(victim) - piece_value(mover) / 10 + self.learned.captures[cap_index_of(mover, victim, m, s.get_present().1)].load(Ordering::Relaxed) * 2 / 5;
                 } else {
                     sc += history.unwrap_or_else(|| self.quiet_value(mover, m, s.get_present().1, cont)) / 3;
                 }
@@ -2021,6 +2140,10 @@ impl AlphaBeta {
         if splits.len() < dim {
             splits.resize_with(dim, Default::default);
         }
+        if axes.start == 0 {
+            // (An earlier node's.)
+            splits.iter_mut().for_each(|s| s.pending = false);
+        }
         if scores.len() < dim {
             scores.resize_with(dim, Vec::new);
         }
@@ -2039,6 +2162,7 @@ impl AlphaBeta {
                 sc.resize(u[n].max().map(|i| i as usize + 1).unwrap_or(0), 0);
                 orders[n].clear();
                 splits[n].valid = false;
+                splits[n].pending = false;
                 continue;
             }
             if n == fba && branch == BranchOrder::Defer {
@@ -2068,7 +2192,11 @@ impl AlphaBeta {
                 if slot.tag != tag || slot.moves.len() != fj.saturating_sub(1) {
                     slot.tag = tag;
                     slot.moves.clear();
-                    slot.moves.extend((1..fj).map(|i| Self::phys_static(s, info, n, i as Index)));
+                    let checks = match info.entry(n, 1.min(fj as Index - 1)) {
+                        Entry::Physical { m, .. } => CheckSquares::of(s.board(m.from.l(), m.from.t(), s.get_present().1), s.get_present().1),
+                        _ => None,
+                    };
+                    slot.moves.extend((1..fj).map(|i| Self::phys_static(s, info, n, i as Index, checks.as_ref())));
                 }
                 Some(&slot.moves)
             } else {
@@ -2084,9 +2212,9 @@ impl AlphaBeta {
                         let p = st[i as usize - 1];
                         let mut sc = p.base;
                         if !p.capture {
-                            sc += (self.history[p.history as usize | self.hist_chk] + self.cont_score(cont, p.follow)) / 3;
+                            sc += (self.learned.history[p.history as usize | self.hist_chk].load(Ordering::Relaxed) + self.cont_score(cont, p.follow)) / 3;
                         } else {
-                            sc += self.cap_history[p.history as usize] * 2 / 5;
+                            sc += self.learned.captures[p.history as usize].load(Ordering::Relaxed) * 2 / 5;
                         }
                         let check = detector.as_mut().is_some_and(|d| p.physical_check || d.reach_check(n, i));
                         if check {
@@ -2104,7 +2232,9 @@ impl AlphaBeta {
             let o = &mut orders[n];
             o.clear();
             o.extend(v.iter().map(|&k| k as u32 as Index));
-            info.split_order(n, o, &mut splits[n]);
+            // (Not needed while a single board's moves are walked, see `BestFirstCursor::split_pending`.)
+            splits[n].valid = false;
+            splits[n].pending = true;
         }
         if let Some(d) = detector {
             d.finish(scratch);
@@ -2190,7 +2320,7 @@ impl AlphaBeta {
                 .iter()
                 .filter(|&i| matches!(info.entry(n, i), Entry::Physical { .. }))
                 .map(|i| {
-                    let p = Self::phys_static(s, info, n, i);
+                    let p = Self::phys_static(s, info, n, i, None);
                     (p.base + if p.physical_check { CHECK_BONUS } else { 0 }, i)
                 })
                 .collect();
@@ -3425,9 +3555,10 @@ impl AlphaBeta {
                 b.actions = 1 << 22;
                 b.steps = 1 << 24;
                 recheck = 1 << 16;
-                // A fixed movetime spends at most a quarter of it here, as a game does: with a
-                // thousand root actions the whole second would leave no time for depth 1.
-                b.deadline = Some(now + game_cap.map_or(ms(ROOT_SCAN_ANALYSIS_MS), |c| c.min(ms(ROOT_SCAN_ANALYSIS_MS))));
+                // A fixed movetime is a game's move too (the browser gives its turns one): a clock's
+                // share. A quarter of it was spent here on every turn with some six timelines,
+                // before depth 1, on one thread.
+                b.deadline = Some(now + plan.map_or(ms(ROOT_SCAN_ANALYSIS_MS), |p| ms((p.optimum / ROOT_SCAN_MORE_DIV).min(ROOT_SCAN_MORE_CAP_MS))));
             }
             MateVerify::Millis(n) => {
                 b.actions = 1 << 22;
@@ -4313,6 +4444,22 @@ impl AlphaBeta {
         v
     }
 
+    /// The uppermost of `splits` another thread has settled: the ply to go back to, the score there
+    /// and whether it is the node's own (else its action's, as the child returns it).
+    fn settled_split(&self) -> Option<(usize, i32, bool)> {
+        self.splits.iter().find_map(|x| {
+            if x.key != 0 {
+                if let Some(v) = self.tt.cutoff(x.key, x.depth, x.beta) {
+                    return Some((x.ply, v, true));
+                }
+                if let Some(v) = self.tt.fail_low(x.key, x.asked, self.thread_id).filter(|&v| v <= x.alpha) {
+                    return Some((x.ply, v, true));
+                }
+            }
+            self.tt.fail_low(x.action, x.depth, self.thread_id).filter(|&v| v <= x.alpha).map(|v| (x.ply + 1, -v, false))
+        })
+    }
+
     fn negamax(&mut self, s: &mut State, depth: i32, ply: usize, alpha: i32, beta: i32, pv: bool) -> i32 {
         let watch = !self.rep.is_empty();
         if watch {
@@ -4325,6 +4472,19 @@ impl AlphaBeta {
         let cost = Self::branch_cost(s);
         let shift = |b: i32| if b.abs() < MATE - 1000 { b - cost } else { b };
         let mut v = self.negamax_here(s, depth, ply, shift(alpha), shift(beta), pv);
+        if let Some((_, score, node)) = self.unwind.filter(|u| u.0 == ply) {
+            self.unwind = None;
+            self.aborted = false;
+            self.proven = false;
+            self.pv_clear(ply);
+            if !node {
+                if watch {
+                    self.rep.pop();
+                }
+                return score;
+            }
+            v = score;
+        }
         if v.abs() < MATE - 1000 {
             v += cost;
         }
@@ -4569,7 +4729,7 @@ impl AlphaBeta {
                 board_reply = Some(a);
             }
         if ply <= MAX_PLY {
-            let counter = self.counter_slot(s, ply).into_iter().flat_map(|i| self.counters[i].iter().flatten()).map(|a| turns_later(a, s.get_present().0)).collect::<Vec<_>>();
+            let counter = self.counter_slot(s, ply).into_iter().flat_map(|i| self.learned.counters[i].lock().expect("no thread panics holding it").clone()).flatten().map(|a| turns_later(&a, s.get_present().0)).collect::<Vec<_>>();
             let more = self.cap_killers[ply].iter().chain(counter.iter()).filter(|_| !excl_node);
             for k in self.killers[ply].iter().flatten().chain(more) {
                 if tt_action.as_ref() != Some(k) && !remembered.iter().any(|r| same_moves(r, k)) {
@@ -4579,7 +4739,7 @@ impl AlphaBeta {
         }
         for (k, act) in remembered.into_iter().enumerate() {
             // Another thread is on it: left to its place among the generated actions.
-            let bkey = if self.smp && searched > 0 && depth >= LMR_MIN_DEPTH { busy_key(key, &act, depth) } else { 0 };
+            let bkey = if self.smp && searched > 0 && depth >= SPLIT_MIN_DEPTH { busy_key(key, &act, depth) } else { 0 };
             if bkey != 0 && self.tt.is_busy(bkey) {
                 board_reply = board_reply.filter(|a| *a != act);
                 continue;
@@ -4588,6 +4748,7 @@ impl AlphaBeta {
             let Some(mark) = Self::make_legal(s, &act, tt_action.as_ref() == Some(&act)) else { continue };
             if bkey != 0 {
                 self.tt.set_busy(bkey, true);
+                self.splits.push(Split { ply, key: if pv || excl_node { 0 } else { key }, depth, asked, alpha, beta, action: bkey });
             }
             let child_depth = depth - super::skill::travel_reduction(self.skill_level, &act) + self.sac_ext(s, &act, ply);
             // The TT action keeps the node's PV status; killers after it are null-window.
@@ -4600,6 +4761,7 @@ impl AlphaBeta {
                 self.search_child(s, mark, searched == 0, child_depth, ply, alpha, beta, pv)
             };
             if bkey != 0 {
+                self.splits.pop();
                 self.tt.set_busy(bkey, false);
             }
             if self.aborted {
@@ -4854,7 +5016,7 @@ impl AlphaBeta {
                     }
                 }
                 batch.sort_by(|a, b| b.0.cmp(&a.0));
-                let split = self.smp && depth >= LMR_MIN_DEPTH;
+                let split = self.smp && depth >= SPLIT_MIN_DEPTH;
                 let queue: Vec<_> = if last { std::mem::take(&mut put_off) } else { batch.into_iter().map(|b| (None, b)).collect() };
                 for (index, item) in queue {
                     let bkey = if split && searched > 0 { busy_key(key, &item.1, depth) } else { 0 };
@@ -5023,6 +5185,7 @@ impl AlphaBeta {
                     self.known_check = child_check;
                     if bkey != 0 {
                         self.tt.set_busy(bkey, true);
+                        self.splits.push(Split { ply, key: if pv || excl_node { 0 } else { key }, depth, asked, alpha, beta, action: bkey });
                     }
                     if searched == 0 {
                         v = -self.negamax(s, child_depth - 1, ply + 1, -beta, -alpha, pv);
@@ -5038,6 +5201,7 @@ impl AlphaBeta {
                         }
                     }
                     if bkey != 0 {
+                        self.splits.pop();
                         self.tt.set_busy(bkey, false);
                         if !self.aborted && v <= alpha && v.abs() < MATE - 1000 {
                             self.tt.store_fail_low(bkey, depth, v, self.thread_id);
@@ -5322,15 +5486,14 @@ impl AlphaBeta {
         true
     }
 
-    /// Each semimove of `act` as the reply on the board it leaves (`board_cuts`).
+    /// Each semimove of `act` as the reply on the board it leaves (`Learned::cuts`).
     fn remember_boards(&mut self, s: &State, act: &MoveSeq) {
         let player = s.get_present().1;
         for m in act {
             if s.get_board_ptr(m.from.l(), m.from.t(), player).is_some() {
                 // The board's `board_key`, kept by the multiverse.
                 let k = s.multiverse().key_of(m.from.l(), m.from.t(), player);
-                let i = k as usize & (BOARD_CUTS - 1);
-                self.board_cuts[i] = (k, *m);
+                self.learned.set_cut(k, m);
             }
         }
     }
@@ -5380,7 +5543,7 @@ impl AlphaBeta {
         self.cutoff_cnt[ply] += 1;
         self.remember_boards(s, act);
         if let Some(i) = self.counter_slot(s, ply) {
-            let c = &mut self.counters[i];
+            let mut c = self.learned.counters[i].lock().expect("no thread panics holding it");
             let act = turns_later(act, -s.get_present().0);
             if c[0].as_ref() != Some(&act) {
                 c.swap(0, 1);
@@ -5396,10 +5559,9 @@ impl AlphaBeta {
             // (the quiet history's linear shape).
             let bonus = (150 * depth - 90).clamp(0, 1600);
             let malus = (bonus * 2).min(2400);
-            let gravity = |h: &mut i32, b: i32| *h += b - *h * b.abs() / HISTORY_MAX;
             let captures = |s: &State, a: &MoveSeq| a.iter().filter(|m| mover_victim(s, m).1 != NO_PIECE).map(|m| cap_index(s, m)).collect::<Vec<_>>();
             for i in captures(s, act) {
-                gravity(&mut self.cap_history[i], bonus);
+                Learned::learn(&self.learned.captures[i], bonus);
             }
             let mut tried = std::mem::take(&mut self.tacticals[ply.min(MAX_PLY)]);
             // Only what differs from the cutting action: a capture it shares did not fail.
@@ -5408,7 +5570,7 @@ impl AlphaBeta {
             tried.compact();
             for &(i, n) in tried.0.iter().filter(|(i, _)| !cut_caps.contains(i)) {
                 for _ in 0..n {
-                    gravity(&mut self.cap_history[i], -malus);
+                    Learned::learn(&self.learned.captures[i], -malus);
                 }
             }
             self.tacticals[ply.min(MAX_PLY)] = tried;
@@ -5416,7 +5578,7 @@ impl AlphaBeta {
             // in the quiet history as a quiet cutoff's would.
             let h = s.get_board_size().1;
             for m in act.iter().filter(|m| !Self::tactical_move(s, m, h)) {
-                gravity(&mut self.history[history_index(s, m) | self.hist_chk], bonus);
+                Learned::learn(&self.learned.history[history_index(s, m) | self.hist_chk], bonus);
             }
             return;
         }
@@ -5449,8 +5611,7 @@ impl AlphaBeta {
     /// the continuation history under the node's follow-up rows `cont`.
     fn learn_quiet(&mut self, s: &State, moves: &[FullMove], cont: [u32; 2], b: i32) {
         for m in moves {
-            let h = &mut self.history[history_index(s, m) | self.hist_chk];
-            *h += b - *h * b.abs() / HISTORY_MAX;
+            Learned::learn(&self.learned.history[history_index(s, m) | self.hist_chk], b);
             self.cont_update(cont, follow_key(mover_victim(s, m).0, m), b);
         }
     }
@@ -5468,15 +5629,15 @@ impl AlphaBeta {
         for (k, &row) in cont.iter().enumerate() {
             if row != NO_ROW {
                 let b = b * CONT_WEIGHTS[k] / 1024;
-                let e = &mut self.cont_history[row as usize | key as usize];
-                let h = *e as i32;
-                *e = (h + b - h * b.abs() / HISTORY_MAX) as i16;
+                let e = &self.learned.cont[row as usize | key as usize];
+                let h = e.load(Ordering::Relaxed) as i32;
+                e.store((h + b - h * b.abs() / HISTORY_MAX) as i16, Ordering::Relaxed);
             }
         }
     }
 
     /// A remembered action put together board by board: on each mandatory board the semimove
-    /// of the last action that cut on that exact board (`board_cuts`), else the killers' move
+    /// of the last action that cut on that exact board (`Learned::cuts`), else the killers' move
     /// from it. With several boards a whole killer is rarely legal again (a filler move on one
     /// board changes it), while each board recurs all over the tree with the same refutation.
     fn board_reply(&self, s: &State, ply: usize) -> Option<MoveSeq> {
@@ -5487,9 +5648,8 @@ impl AlphaBeta {
             let (t, _) = s.get_timeline_end(l);
             s.get_board_ptr(l, t, player)?;
             let k = s.multiverse().key_of(l, t, player);
-            let e = self.board_cuts[k as usize & (BOARD_CUTS - 1)];
-            if e.0 == k && e.1.from.l() == l && e.1.from.t() == t {
-                out.push(e.1);
+            if let Some(m) = self.learned.cut(k).filter(|m| m.from.l() == l && m.from.t() == t) {
+                out.push(m);
                 hit = true;
             } else {
                 out.push(*self.killers[ply].iter().flatten().flat_map(|k| k.iter()).find(|m| m.from.l() == l && m.from.t() == t)?);
@@ -5666,6 +5826,8 @@ struct HelperJob {
     root_checks: Arc<std::collections::HashMap<MoveSeq, Vec<FullMove>>>,
     root_exclude: Vec<FullMove>,
     root_require: Option<RootRequire>,
+    known: Arc<KnownCache>,
+    learned: Arc<Learned>,
 }
 
 enum HelperMsg {
@@ -5756,7 +5918,8 @@ impl Helper {
             .spawn(move || {
                 // Between searches the helper holds no table, so a replaced one is freed.
                 let no_tt = Arc::new(TtTable::with_len(1));
-                let mut e = AlphaBeta::with_tt(no_tt.clone());
+                // (Each search brings its tables.)
+                let mut e = AlphaBeta::with_tables(no_tt.clone(), KnownCache { slots: Vec::new() }, Learned::default());
                 e.thread_id = thread_id;
                 e.smp = true;
                 while let Ok(msg) = rx.recv() {
@@ -5764,19 +5927,17 @@ impl Helper {
                     crate::misc::shared_memory::sync();
                     match msg {
                         HelperMsg::NewGame => {
-                            e.history.iter_mut().for_each(|h| *h = 0);
-                            e.cap_history.iter_mut().for_each(|h| *h = 0);
-                            e.cont_history.iter_mut().for_each(|h| *h = 0);
-                            e.board_cuts.iter_mut().for_each(|c| c.0 = 0);
-                            e.counters.fill([None, None]);
+                            // (What is shared the main thread clears.)
                             e.cap_killers.fill(None);
                         }
                         HelperMsg::Search(job) => {
-                            let HelperJob { root, roots, roots_complete, max_depth, resumed_depth, multipv, nnue, nnue_blend, rep, start, tt, stop, counters, done, root_checks, root_exclude, root_require } = *job;
+                            let HelperJob { root, roots, roots_complete, max_depth, resumed_depth, multipv, nnue, nnue_blend, rep, start, tt, stop, counters, done, root_checks, root_exclude, root_require, known, learned } = *job;
                             if stop.load(Ordering::Relaxed) {
                                 continue; // That search is over already.
                             }
                             e.tt = tt;
+                            e.known = known;
+                            e.learned = learned;
                             e.multipv = multipv;
                             e.rep = rep;
                             e.root_checks = root_checks;
@@ -5789,7 +5950,6 @@ impl Helper {
                             } || e.nnue_blend != nnue_blend {
                                 e.nnue = nnue;
                                 e.nnue_blend = nnue_blend;
-                                e.known.clear();
                                 e.nnue_cache.clear();
                             }
                             one_thread_a_core(counters.len() + 1);
@@ -5817,13 +5977,7 @@ impl AlphaBeta {
     pub fn new_game(&mut self) {
         let n = self.tt.len();
         self.set_tt(|| TtTable::with_len(n));
-        for h in self.history.iter_mut() {
-            *h = 0;
-        }
-        self.cap_history.iter_mut().for_each(|h| *h = 0);
-        self.cont_history.iter_mut().for_each(|h| *h = 0);
-        self.board_cuts.iter_mut().for_each(|c| c.0 = 0);
-        self.counters.fill([None, None]);
+        self.learned.clear();
         self.cap_killers.fill(None);
         self.prev_move_score = None;
         self.prev_root_check = false;
@@ -5909,6 +6063,7 @@ impl AlphaBeta {
             ("Skill Level", Some(n)) if n.is_finite() => {
                 let level = n.clamp(1.0, 8.0) as u8;
                 if level != self.skill_level {
+                    self.known.clear();
                     self.new_game();
                     self.resume = None;
                 }
@@ -5976,9 +6131,10 @@ impl AlphaBeta {
         self.nodes = 0;
         self.helper_nodes = 0;
         self.helper_results = 0;
-        self.known.clear();
         self.travel_memo.map.clear();
         self.aborted = false;
+        self.unwind = None;
+        self.splits.clear();
         self.node_limit = node_limit;
         self.deadline = deadline;
         for k in self.killers.iter_mut() {
@@ -6350,6 +6506,8 @@ impl AlphaBeta {
                 root_checks: self.root_checks.clone(),
                 root_exclude: self.root_exclude.clone(),
                 root_require: self.root_require.clone(),
+                known: self.known.clone(),
+                learned: self.learned.clone(),
             };
             if h.tx.send(HelperMsg::Search(Box::new(job))).is_ok() {
                 launched += 1;
@@ -6519,6 +6677,7 @@ impl AlphaBeta {
                         let mut nw_high = false;
                         if bkey != 0 {
                             self.tt.set_busy(bkey, true);
+                            self.splits.push(Split { ply: 0, key: 0, depth, asked: depth, alpha, beta, action: bkey });
                         }
                         let v = if k == 0 {
                             -self.negamax(&mut work, child_depth - 1, 1, -beta, -alpha, true)
@@ -6552,6 +6711,7 @@ impl AlphaBeta {
                             v
                         };
                         if bkey != 0 {
+                            self.splits.pop();
                             self.tt.set_busy(bkey, false);
                             if !self.aborted && v <= alpha && v.abs() < MATE - 1000 {
                                 self.tt.store_fail_low(bkey, depth, v, self.thread_id);
@@ -7481,7 +7641,7 @@ mod tests {
     }
 }
 
-/// Entries of `AlphaBeta::board_cuts` (a power of two).
+/// Entries of `Learned::cuts` (a power of two).
 const BOARD_CUTS: usize = 1 << 16;
 
 /// Whether two actions play the same moves, in any order.
