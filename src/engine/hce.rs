@@ -392,42 +392,38 @@ pub(crate) fn side_attacks(b: &Board, c: bool) -> Side {
     let mine = b.hostile(!c);
     let occ = b.occupied();
     let mut s = Side { attacks: 0, attacks_nr: 0, mob: [0; 5] };
-    for sq in marked_pos(mine) {
-        let z = pmask(sq);
-        let a = if b.lpawn() & z != 0 {
-            if c { black_pawn_attack(sq) } else { white_pawn_attack(sq) }
-        } else if b.lknight() & z != 0 {
-            let a = knight_attack(sq);
-            s.mob[0] += (a & !own).count_ones() as i32;
-            a
-        } else if b.lking() & z != 0 {
-            let a = king_attack(sq);
-            s.mob[4] += (a & !own).count_ones() as i32;
-            a
-        } else {
-            let r = b.lrook() & z != 0;
-            let bi = b.lbishop() & z != 0;
-            let mut a = 0;
-            if r {
-                a |= rook_attack(sq, occ);
-            }
-            if bi {
-                a |= bishop_attack(sq, occ);
-            }
-            let m = (a & !own).count_ones() as i32;
-            match (r, bi) {
-                (true, true) => s.mob[3] += m,
-                (true, false) => s.mob[2] += m,
-                (false, true) => s.mob[1] += m,
-                _ => {}
-            }
-            a
-        };
-        s.attacks |= a;
-        if b.royal() & z == 0 {
-            s.attacks_nr |= a;
-        }
+    // (Each piece is of one of these kinds; royals are kings or queens.)
+    let pawns = b.lpawn() & mine;
+    let front = if c { shift_south(pawns) } else { shift_north(pawns) };
+    s.attacks_nr = shift_west(front) | shift_east(front);
+    for sq in marked_pos(b.lknight() & mine) {
+        let a = knight_attack(sq);
+        s.mob[0] += (a & !own).count_ones() as i32;
+        s.attacks_nr |= a;
     }
+    let mut royal = 0;
+    for sq in marked_pos(b.lking() & mine) {
+        let a = king_attack(sq);
+        s.mob[4] += (a & !own).count_ones() as i32;
+        *if b.royal() >> sq & 1 != 0 { &mut royal } else { &mut s.attacks_nr } |= a;
+    }
+    let (rooks, bishops) = (b.lrook() & mine, b.lbishop() & mine);
+    for sq in marked_pos(rooks & !bishops) {
+        let a = rook_attack(sq, occ);
+        s.mob[2] += (a & !own).count_ones() as i32;
+        s.attacks_nr |= a;
+    }
+    for sq in marked_pos(bishops & !rooks) {
+        let a = bishop_attack(sq, occ);
+        s.mob[1] += (a & !own).count_ones() as i32;
+        s.attacks_nr |= a;
+    }
+    for sq in marked_pos(rooks & bishops) {
+        let a = rook_attack(sq, occ) | bishop_attack(sq, occ);
+        s.mob[3] += (a & !own).count_ones() as i32;
+        *if b.royal() >> sq & 1 != 0 { &mut royal } else { &mut s.attacks_nr } |= a;
+    }
+    s.attacks = s.attacks_nr | royal;
     s
 }
 

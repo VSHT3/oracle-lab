@@ -606,10 +606,21 @@ impl Line {
 /// Four bitboards, one per direction of a shift left, then right, and what stays on the board:
 /// north, south, east, west, or the diagonals.
 #[derive(Clone, Copy)]
-struct Four(#[cfg(target_feature = "avx2")] std::arch::x86_64::__m256i, #[cfg(not(target_feature = "avx2"))] [Bitboard; 4]);
+struct Four(
+    #[cfg(target_feature = "avx2")] std::arch::x86_64::__m256i,
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))] [std::arch::wasm32::v128; 2],
+    #[cfg(not(any(target_feature = "avx2", all(target_arch = "wasm32", target_feature = "simd128"))))] [Bitboard; 4],
+);
 
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 const STRAIGHT: ([u64; 4], [u64; 4], [Bitboard; 4]) = ([8, 0, 1, 0], [0, 8, 0, 1], [!0, !0, !A_FILE, !H_FILE]);
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 const DIAGONAL: ([u64; 4], [u64; 4], [Bitboard; 4]) = ([9, 7, 0, 0], [0, 0, 9, 7], [!A_FILE, !H_FILE, !H_FILE, !A_FILE]);
+// (A register's two lanes shift by the same number of bits, one left and one right.)
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+const STRAIGHT: ([u32; 2], [[Bitboard; 2]; 2]) = ([8, 1], [[!0, !0], [!A_FILE, !H_FILE]]);
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+const DIAGONAL: ([u32; 2], [[Bitboard; 2]; 2]) = ([9, 7], [[!A_FILE, !H_FILE], [!H_FILE, !A_FILE]]);
 
 // (The compiler makes one direction after another of the portable code.)
 #[cfg(target_feature = "avx2")]
@@ -646,7 +657,38 @@ impl Four {
     }
 }
 
-#[cfg(not(target_feature = "avx2"))]
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+impl Four {
+    #[inline(always)]
+    fn all(x: Bitboard) -> Four {
+        Four([std::arch::wasm32::u64x2_splat(x); 2])
+    }
+    #[inline(always)]
+    fn or(self, o: Four) -> Four {
+        Four([0, 1].map(|i| std::arch::wasm32::v128_or(self.0[i], o.0[i])))
+    }
+    /// `self` without `o`.
+    #[inline(always)]
+    fn less(self, o: Four) -> Four {
+        Four([0, 1].map(|i| std::arch::wasm32::v128_andnot(self.0[i], o.0[i])))
+    }
+    #[inline(always)]
+    fn step(self, (by, on): &([u32; 2], [[Bitboard; 2]; 2])) -> Four {
+        use std::arch::wasm32::*;
+        Four([0, 1].map(|i| {
+            let moved = i64x2_shuffle::<0, 3>(i64x2_shl(self.0[i], by[i]), u64x2_shr(self.0[i], by[i]));
+            v128_and(moved, u64x2(on[i][0], on[i][1]))
+        }))
+    }
+    #[inline(always)]
+    fn union(self) -> Bitboard {
+        use std::arch::wasm32::*;
+        let x = v128_or(self.0[0], self.0[1]);
+        u64x2_extract_lane::<0>(x) | u64x2_extract_lane::<1>(x)
+    }
+}
+
+#[cfg(not(any(target_feature = "avx2", all(target_arch = "wasm32", target_feature = "simd128"))))]
 impl Four {
     #[inline(always)]
     fn all(x: Bitboard) -> Four {
@@ -1077,8 +1119,7 @@ impl Model {
 
     /// Both views' accumulators of `b` into place `to` of `accs`, from those of `prev` at `from`.
     fn update_board(&self, prev: &Board, b: &Board, h: i32, (accs, from, to): (&mut [i16], usize, usize), [old, new]: &mut [Rows; 2]) -> Moves {
-        let (pa, ba) = (prev.raw_bbs(), b.raw_bbs());
-        let changed = pa.iter().zip(&ba).fold(0, |m, (x, y)| m | (x ^ y));
+        let changed = changes(prev, b);
         // The attacks that came or went, or whose attacker or target changed: only those of
         // pieces that changed, or that reach a changed square (a line opens or closes on one).
         let (was, now) = (Attacks::of(prev), Attacks::of(b));
@@ -1428,6 +1469,17 @@ struct Past {
     walks: [Walk; 2],
 }
 
+/// Boards of `Cache::recent`, and the most squares one may differ on to be updated from (from scratch, a
+/// board costs about as much as that many changes).
+const RECENT: usize = 8;
+const RECENT_DIFF: u32 = 10;
+
+/// The squares on which `a` and `b` differ.
+#[inline]
+fn changes(a: &Board, b: &Board) -> Bitboard {
+    a.raw_bbs().iter().zip(&b.raw_bbs()).fold(0, |m, (x, y)| m | (x ^ y))
+}
+
 /// Boards by key (direct-mapped; a hit is a full key match): both views' accumulators and,
 /// once asked for, the embedding for each side to move.
 pub struct Cache {
@@ -1437,6 +1489,10 @@ pub struct Cache {
     slots: Vec<Slot>,
     accs: Vec<i16>,
     pasts: Vec<Past>,
+    /// The boards computed last (slot, key and board), the oldest at `oldest`: a board without a cached
+    /// one before it on its timeline is updated from the one most like it.
+    recent: [(usize, u64, Board); RECENT],
+    oldest: usize,
     /// Scratch for `Model::update_board`.
     rows_scratch: Box<[Rows; 2]>,
     /// Scratch for the linked timelines' rows.
@@ -1450,7 +1506,7 @@ impl Cache {
     const FLAGS: u64 = 7;
 
     pub fn new() -> Cache {
-        Cache { keys: Vec::new(), slots: Vec::new(), accs: Vec::new(), pasts: Vec::new(), rows_scratch: Box::new([Rows::NONE; 2]), work: Vec::new(), lines: Vec::new() }
+        Cache { keys: Vec::new(), slots: Vec::new(), accs: Vec::new(), pasts: Vec::new(), recent: [(0, 0, Board::default()); RECENT], oldest: 0, rows_scratch: Box::new([Rows::NONE; 2]), work: Vec::new(), lines: Vec::new() }
     }
 
     /// Forget every entry (another model, or a new one).
@@ -1543,8 +1599,16 @@ impl Cache {
             }
             self.slots[i].moves = match from {
                 Some((p, j)) => m.update_board(p, b, h, (&mut self.accs, j, i), &mut self.rows_scratch),
-                None => m.refresh_board(b, h, &mut self.accs[i * 2 * ACC..(i + 1) * 2 * ACC]),
+                None => {
+                    let like = self.recent.iter().filter(|r| self.holds(r.0, r.1)).map(|r| (changes(&r.2, b).count_ones(), r)).min_by_key(|r| r.0).filter(|r| r.0 <= RECENT_DIFF);
+                    match like {
+                        Some((_, &(j, _, ref p))) => m.update_board(p, b, h, (&mut self.accs, j, i), &mut self.rows_scratch),
+                        None => m.refresh_board(b, h, &mut self.accs[i * 2 * ACC..(i + 1) * 2 * ACC]),
+                    }
+                }
             };
+            self.recent[self.oldest] = (i, key, *b);
+            self.oldest = (self.oldest + 1) % RECENT;
             self.keys[i] = key | 1;
         }
         let bit = 2u64 << stm as u32;
@@ -1773,15 +1837,25 @@ mod kernels {
         // SAFETY: each pair's 2 * h weights and 4 * N outputs are in their slices (above).
         unsafe {
             let mut acc: [v128; N] = std::array::from_fn(|k| v128_load(sum.as_ptr().add(4 * k).cast()));
-            for (p, v) in x.chunks_exact(2).enumerate() {
-                let both = (v[0] as u16 as u32) | (v[1] as u16 as u32) << 16;
-                if both == 0 {
-                    continue;
-                }
-                let xv = u32x4_splat(both);
-                let g = w.as_ptr().add(p * h * 2);
-                for (k, s) in acc.iter_mut().enumerate() {
-                    *s = i32x4_add(*s, i32x4_dot_i16x8(xv, v128_load(g.add(8 * k).cast())));
+            // The pairs that are not zero, found 8 at a time without branching on each.
+            let pairs = x.len() / 2;
+            for b in (0..pairs).step_by(8) {
+                let mut nz = if b + 8 <= pairs {
+                    let zero = |i: usize| i32x4_eq(v128_load(x.as_ptr().add(2 * b + 8 * i).cast()), i32x4_splat(0));
+                    !i8x16_bitmask(i16x8_narrow_i32x4(zero(0), zero(1))) & 0xffff
+                } else {
+                    // (Two bits a pair, as above.)
+                    (1 << (2 * (pairs - b))) - 1
+                };
+                nz &= 0x5555;
+                while nz != 0 {
+                    let p = b + nz.trailing_zeros() as usize / 2;
+                    nz &= nz - 1;
+                    let xv = v128_load32_splat(x.as_ptr().add(2 * p).cast());
+                    let g = w.as_ptr().add(p * h * 2);
+                    for (k, s) in acc.iter_mut().enumerate() {
+                        *s = i32x4_add(*s, i32x4_dot_i16x8(xv, v128_load(g.add(8 * k).cast())));
+                    }
                 }
             }
             acc.iter().enumerate().for_each(|(k, &s)| v128_store(sum.as_mut_ptr().add(4 * k).cast(), s));

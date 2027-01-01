@@ -1,0 +1,8 @@
+{
+  "name": "net-fm",
+  "old": "90b737a75243d17db1aee248ed2688fd4bfd811a",
+  "tc": "movetime 400",
+  "games": 8000,
+  "shards": 40,
+  "seconds": 9000
+}
