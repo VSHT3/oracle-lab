@@ -18,6 +18,8 @@ pub struct AxisOrders {
 #[derive(Clone, Debug, Default)]
 pub struct AxisSplit {
     pub valid: bool,
+    /// The order was written and its split is still to be made.
+    pub pending: bool,
     pub nonjump: Vec<Index>,
     /// The arrivals from departure axis `fa` are `arrivals[from[fa]..from[fa + 1]]`.
     pub arrivals: Vec<Index>,
@@ -45,6 +47,17 @@ impl AxisOrders {
     /// One list per axis, none shared.
     pub fn new(lists: Vec<Vec<Index>>) -> Self {
         AxisOrders { lists, shared: usize::MAX, splits: Vec::new() }
+    }
+
+    /// Makes the pending splits with `split`.
+    #[inline]
+    pub fn split_pending(&mut self, mut split: impl FnMut(usize, &[Index], &mut AxisSplit)) {
+        for (n, (o, sp)) in self.lists.iter().zip(&mut self.splits).enumerate() {
+            if sp.pending {
+                split(n, o, sp);
+                sp.pending = false;
+            }
+        }
     }
 
     /// The order of axis `n`.

@@ -25,7 +25,7 @@
 //!
 //! Elsewhere all of this compiles to nothing.
 
-#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+#[cfg(wasm_threads)]
 mod imp {
     use core::arch::wasm32::{memory_grow, memory_size};
     use std::alloc::{GlobalAlloc, Layout, System};
@@ -218,6 +218,6 @@ mod imp {
 /// allocated); a no-op outside the threaded browser build.
 #[inline]
 pub fn sync() {
-    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+    #[cfg(wasm_threads)]
     imp::sync_pages(0);
 }
