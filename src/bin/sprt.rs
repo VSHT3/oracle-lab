@@ -1,6 +1,7 @@
 //! SPRT match harness: plays colour-swapped opening pairs between NEW and BASE 5DUCI engines,
 //! referees every action with the kairos rules core and stops on a pentanomial GSPRT decision.
 //! sprt --new <cmd> --base <cmd> [--book f | --book-plies N [--book-margin M] [--unpaired]] [--tc B+I[/dD][/tT] [--tc-new B+I...]] [--games-out f]
+//! --nodes N [--nodes-new M]: fixed nodes a move (NEW M of them: what a doubling is worth).
 //! --tc-new: NEW plays on its own clock (time odds, e.g. teacher games), BASE on --tc.
 //! --unpaired: each game of a pair gets its own generated opening (self-play data: identical
 //! deterministic engines would otherwise replay the same game with colours swapped).
@@ -404,6 +405,8 @@ struct Config {
     new_options: Vec<String>,
     base_options: Vec<String>,
     go: String,
+    /// NEW's own `go` in a node-odds match (`--nodes-new`, with `--nodes`).
+    go_new: Option<String>,
     /// Fixed-node self-play (--nodes N --unpaired): each search gets N +-15% nodes, so games
     /// from the same opening still diverge.
     jitter_nodes: Option<u64>,
@@ -759,7 +762,7 @@ fn play_game(cfg: &Config, procs: &mut [Option<Proc>; 2], op: &Opening, new_firs
                     x ^= x >> 33;
                     format!("go nodes {}", n * 85 / 100 + x % (n * 30 / 100 + 1))
                 }
-                None => cfg.go.clone(),
+                None => cfg.go_new.clone().filter(|_| side == 0).unwrap_or_else(|| cfg.go.clone()),
             },
         };
         let t0 = Instant::now();
@@ -936,10 +939,11 @@ fn main() {
         new_options: args_all(&args, "--new-option"),
         base_options: args_all(&args, "--base-option"),
         go: go.clone(),
+        go_new: arg(&args, "--nodes-new").map(|n| format!("go nodes {}", n)),
         jitter_nodes: if unpaired && clock.is_none() { arg(&args, "--nodes").and_then(|v| v.parse().ok()) } else { None },
         clock,
         clock_new,
-        timeout: Duration::from_millis(budget_ms * 4 + 10000),
+        timeout: Duration::from_millis(budget_ms * 4 + 60_000),
         max_actions,
     };
     let lower = (beta / (1.0 - alpha)).ln();

@@ -2394,6 +2394,9 @@ impl HcCursor {
             if memo && self.memo.covers(&hc) || self.excluded.covers(&hc) {
                 continue;
             }
+            if let HcOrdering::Precomputed(o) = &mut self.order {
+                o.split_pending(|n, list, out| info.split_order(n, list, out));
+            }
             if !info.take_point(&mut hc, &self.order, &mut self.sc) {
                 continue;
             }
@@ -2866,6 +2869,9 @@ impl BestFirstCursor {
                 continue;
             }
             self.heap.need_branch(&hc, true, fill);
+            if let HcOrdering::Precomputed(o) = &mut self.heap.order {
+                o.split_pending(|n, list, out| info.split_order(n, list, out));
+            }
             if !info.take_point(&mut hc, &self.heap.order, &mut self.sc) {
                 continue;
             }
